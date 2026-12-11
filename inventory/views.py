@@ -4,7 +4,7 @@ from django.db.models import Count, Sum, Q, Subquery, OuterRef
 from django.utils import timezone
 from django.db import transaction
 from django.http import HttpRequest, HttpResponse
-from inventory.models import Product, Reservation, ReservationLine, Unit, EquipmentType, Client, DefectType, Kit, Assembly, AssemblyUnit, Return, MovementLog
+from inventory.models import Product, Reservation, ReservationLine, Unit, EquipmentType, Client, DefectType, Kit, KitComponent, Assembly, AssemblyUnit, Return, MovementLog
 from inventory.services import ReservationService, AssemblyService, ServiceService, ShipmentService, ReturnService
 from django.shortcuts import get_object_or_404, render, redirect
 from django.contrib import messages
