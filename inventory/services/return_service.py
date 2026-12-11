@@ -135,7 +135,7 @@ class ReturnService:
                 service_received_at=timezone.now(),
             )
 
-        assembly.save(update_fields=["status", "updated_at"])
+        assembly.save(update_fields=["status"])
 
         # Логирование
         log_movement(

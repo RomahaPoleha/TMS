@@ -4,10 +4,10 @@ from django.core.exceptions import ValidationError
 from inventory.models import (
     Client, EquipmentType, Product, Unit, DefectType,
     Kit, KitComponent, Assembly, AssemblyUnit,
-    Reservation, ReservationLine, Return,
+    Reservation, ReservationLine, Return, Shipment, MovementLog, Batch,
 )
 from inventory.services import (
-    AssemblyService, ReservationService, ServiceService, ReturnService,
+    AssemblyService, ReservationService, ServiceService, ReturnService, ShipmentService,
 )
 
 
@@ -411,3 +411,269 @@ class ReturnServiceTests(TestCase):
         """Не найдено → ValidationError"""
         with self.assertRaises(ValidationError):
             ReturnService.find_sold_unit("NONEXISTENT")
+
+
+class ShipmentServiceTests(TestCase):
+    """Тесты ShipmentService"""
+
+    def setUp(self):
+        self.client_obj = Client.objects.create(name="Клиент")
+        self.equip_type = EquipmentType.objects.create(name="Тип")
+        self.product_ns = Product.objects.create(
+            name="Товар без серийника", equipment_type=self.equip_type, requires_serial=False
+        )
+        self.product = Product.objects.create(
+            name="Товар", equipment_type=self.equip_type, requires_serial=True
+        )
+
+    def test_create_from_reservation(self):
+        """Создание отгрузки из исполненного резерва"""
+        Unit.objects.create(product=self.product_ns, status="READY")
+        Unit.objects.create(product=self.product_ns, status="READY")
+        reservation = ReservationService.create_reservation(
+            client=self.client_obj,
+            product_lines=[(self.product_ns, 2)],
+        )
+        ReservationService.ship_reservation(reservation)
+        line = reservation.lines.first()
+        units = list(Unit.objects.filter(product=self.product_ns, status="SOLD"))
+        shipment = ShipmentService.create_from_reservation(reservation, {line: units})
+        self.assertEqual(shipment.client, self.client_obj)
+        self.assertEqual(shipment.reservation, reservation)
+        self.assertEqual(shipment.shipmentitem_set.count(), 2)
+
+    def test_create_from_reservation_not_fulfilled_raises(self):
+        """Нельзя создать отгрузку из неисполненного резерва"""
+        reservation = ReservationService.create_reservation(
+            client=self.client_obj,
+            product_lines=[(self.product_ns, 1)],
+        )
+        with self.assertRaises(ValidationError):
+            ShipmentService.create_from_reservation(reservation, {})
+
+    def test_create_from_reservation_unit_not_sold_raises(self):
+        """Unit не SOLD → ValidationError"""
+        Unit.objects.create(product=self.product_ns, status="READY")
+        reservation = ReservationService.create_reservation(
+            client=self.client_obj,
+            product_lines=[(self.product_ns, 1)],
+        )
+        ReservationService.ship_reservation(reservation)
+        line = reservation.lines.first()
+        unit = Unit.objects.filter(product=self.product_ns).first()
+        unit.status = "READY"
+        unit.save()
+        with self.assertRaises(ValidationError):
+            ShipmentService.create_from_reservation(reservation, {line: [unit]})
+
+    def test_create_manual(self):
+        """Ручная отгрузка без резерва"""
+        u1 = Unit.objects.create(product=self.product, status="READY", serial_number="SN-1")
+        u2 = Unit.objects.create(product=self.product, status="READY", serial_number="SN-2")
+        shipment = ShipmentService.create_manual(self.client_obj, [u1, u2])
+        self.assertEqual(shipment.client, self.client_obj)
+        self.assertIsNone(shipment.reservation)
+        self.assertEqual(shipment.shipmentitem_set.count(), 2)
+        u1.refresh_from_db()
+        u2.refresh_from_db()
+        self.assertEqual(u1.status, "SOLD")
+        self.assertEqual(u2.status, "SOLD")
+
+    def test_create_manual_not_ready_raises(self):
+        """Нельзя отгрузить не-READY Unit"""
+        u = Unit.objects.create(product=self.product, status="IN_STOCK", serial_number="SN-X")
+        with self.assertRaises(ValidationError):
+            ShipmentService.create_manual(self.client_obj, [u])
+
+
+class MovementLogTests(TestCase):
+    """Тесты log_movement"""
+
+    def test_log_movement_creates_record(self):
+        from inventory.services.movement import log_movement
+        log_movement(
+            object_type="unit",
+            object_id=1,
+            serial_number="SN-1",
+            action="created",
+            comment="тест",
+        )
+        self.assertEqual(MovementLog.objects.count(), 1)
+        log = MovementLog.objects.first()
+        self.assertEqual(log.object_type, "unit")
+        self.assertEqual(log.object_id, 1)
+        self.assertEqual(log.action, "created")
+
+
+class ModelTests(TestCase):
+    """Тесты моделей"""
+
+    def setUp(self):
+        self.equip_type = EquipmentType.objects.create(name="Тип")
+        self.product = Product.objects.create(
+            name="Товар", equipment_type=self.equip_type, requires_serial=True
+        )
+        self.product_ns = Product.objects.create(
+            name="Товар без серийника", equipment_type=self.equip_type, requires_serial=False
+        )
+
+    def test_batch_creates_units(self):
+        """Приёмка создаёт Units по количеству"""
+        Batch.objects.create(product=self.product, quantity=5)
+        self.assertEqual(Unit.objects.filter(product=self.product, status="IN_STOCK").count(), 5)
+
+    def test_unit_clean_requires_defect_for_service(self):
+        """Unit в IN_SERVICE требует defect_type/comment/task_url"""
+        unit = Unit(status="IN_SERVICE", product=self.product)
+        with self.assertRaises(ValidationError):
+            unit.clean()
+
+    def test_unit_clean_ok_with_fields(self):
+        dt = DefectType.objects.create(name="Дефект")
+        unit = Unit(
+            status="IN_SERVICE", product=self.product,
+            defect_type=dt, service_comment="проблема", task_url="https://x",
+        )
+        unit.clean()  # не должно бросать
+
+    def test_assembly_unit_unique(self):
+        """Один Unit не может быть в двух сборках"""
+        kit = Kit.objects.create(name="К", equipment_type=self.equip_type)
+        KitComponent.objects.create(kit=kit, product=self.product, quantity=1)
+        u = Unit.objects.create(product=self.product, status="READY", serial_number="SN-1")
+        a1 = Assembly.objects.create(kit=kit, serial_number="A1", status="READY")
+        AssemblyUnit.objects.create(assembly=a1, unit=u)
+        a2 = Assembly.objects.create(kit=kit, serial_number="A2", status="READY")
+        from django.db import IntegrityError
+        with self.assertRaises(IntegrityError):
+            AssemblyUnit.objects.create(assembly=a2, unit=u)
+
+    def test_reservation_line_check_constraint(self):
+        """ReservationLine: ровно одна цель"""
+        client = Client.objects.create(name="К")
+        reservation = Reservation.objects.create(client=client)
+        from django.db import IntegrityError
+        with self.assertRaises(IntegrityError):
+            ReservationLine.objects.create(
+                reservation=reservation, type="product", quantity=1,
+                product=None, assembly=None, kit=None,
+            )
+
+    def test_kit_component_unique_together(self):
+        """KitComponent: уникальная пара kit+product"""
+        kit = Kit.objects.create(name="К2", equipment_type=self.equip_type)
+        KitComponent.objects.create(kit=kit, product=self.product, quantity=1)
+        from django.db import IntegrityError
+        with self.assertRaises(IntegrityError):
+            KitComponent.objects.create(kit=kit, product=self.product, quantity=2)
+
+    def test_get_available_units_for_kit(self):
+        """Доступные Units по компонентам"""
+        kit = Kit.objects.create(name="К3", equipment_type=self.equip_type)
+        kc = KitComponent.objects.create(kit=kit, product=self.product, quantity=1)
+        Unit.objects.create(product=self.product, status="IN_STOCK", serial_number="S1")
+        Unit.objects.create(product=self.product, status="SOLD", serial_number="S2")
+        result = AssemblyService.get_available_units_for_kit(kit)
+        self.assertEqual(result[kc].count(), 1)
+
+    def test_calculate_potential_zero_components(self):
+        """Комплект без компонентов → 0"""
+        kit = Kit.objects.create(name="Пустой", equipment_type=self.equip_type)
+        self.assertEqual(AssemblyService.calculate_potential_count(kit), 0)
+
+    def test_unit_save_sets_service_received_at(self):
+        dt = DefectType.objects.create(name="Дефект2")
+        unit = Unit.objects.create(product=self.product, status="READY", serial_number="SN-Z")
+        unit.status = "IN_SERVICE"
+        unit.defect_type = dt
+        unit.service_comment = "x"
+        unit.task_url = "https://x"
+        unit.save()
+        unit.refresh_from_db()
+        self.assertIsNotNone(unit.service_received_at)
+
+    def test_unit_save_sets_service_resolved_at(self):
+        dt = DefectType.objects.create(name="Дефект3")
+        unit = Unit.objects.create(product=self.product, status="READY", serial_number="SN-W")
+        unit.status = "IN_SERVICE"
+        unit.defect_type = dt
+        unit.service_comment = "x"
+        unit.task_url = "https://x"
+        unit.save()
+        unit.status = "READY"
+        unit.save()
+        unit.refresh_from_db()
+        self.assertIsNotNone(unit.service_resolved_at)
+
+
+class ReturnServiceAssemblyTests(TestCase):
+    """Тесты возврата сборок"""
+
+    def setUp(self):
+        self.client_obj = Client.objects.create(name="Клиент")
+        self.equip_type = EquipmentType.objects.create(name="Тип")
+        self.product = Product.objects.create(
+            name="Товар", equipment_type=self.equip_type, requires_serial=True
+        )
+        self.kit = Kit.objects.create(name="Комплект", equipment_type=self.equip_type)
+        KitComponent.objects.create(kit=self.kit, product=self.product, quantity=1)
+        self.unit = Unit.objects.create(product=self.product, status="ASSEMBLED", serial_number="SN-1")
+        self.assembly = Assembly.objects.create(kit=self.kit, serial_number="KIT-001", status="SOLD")
+        AssemblyUnit.objects.create(assembly=self.assembly, unit=self.unit)
+
+    def test_process_assembly_return_back_to_stock(self):
+        ret = ReturnService.process_assembly_return(
+            assembly=self.assembly,
+            client=self.client_obj,
+            reason="Не подошёл",
+            disposition=Return.DISPOSITION_BACK_TO_STOCK,
+        )
+        self.assertEqual(ret.disposition, Return.DISPOSITION_BACK_TO_STOCK)
+        self.assembly.refresh_from_db()
+        self.unit.refresh_from_db()
+        self.assertEqual(self.assembly.status, "READY")
+        self.assertEqual(self.unit.status, "READY")
+
+    def test_process_assembly_return_to_service(self):
+        dt = DefectType.objects.create(name="Дефект")
+        ret = ReturnService.process_assembly_return(
+            assembly=self.assembly,
+            client=self.client_obj,
+            reason="Сломан",
+            disposition=Return.DISPOSITION_TO_SERVICE,
+            defect_type=dt,
+            comment="трещина",
+        )
+        self.assertEqual(ret.disposition, Return.DISPOSITION_TO_SERVICE)
+        self.assembly.refresh_from_db()
+        self.unit.refresh_from_db()
+        self.assertEqual(self.assembly.status, "IN_SERVICE")
+        self.assertEqual(self.unit.status, "IN_SERVICE")
+
+    def test_process_assembly_return_not_sold_raises(self):
+        self.assembly.status = "READY"
+        self.assembly.save()
+        with self.assertRaises(ValidationError):
+            ReturnService.process_assembly_return(
+                assembly=self.assembly,
+                client=self.client_obj,
+                reason="Тест",
+                disposition=Return.DISPOSITION_BACK_TO_STOCK,
+            )
+
+    def test_process_assembly_return_to_service_no_defect_raises(self):
+        with self.assertRaises(ValidationError):
+            ReturnService.process_assembly_return(
+                assembly=self.assembly,
+                client=self.client_obj,
+                reason="Тест",
+                disposition=Return.DISPOSITION_TO_SERVICE,
+            )
+
+    def test_find_sold_assembly(self):
+        assembly = ReturnService.find_sold_assembly("KIT-001")
+        self.assertEqual(assembly.id, self.assembly.id)
+
+    def test_find_sold_assembly_not_found(self):
+        with self.assertRaises(ValidationError):
+            ReturnService.find_sold_assembly("NONEXISTENT")
